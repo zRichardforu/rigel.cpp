@@ -17,6 +17,25 @@
 static void test(void) {
     common_params params;
 
+    {
+        common_params inspect_params;
+        auto inspect = common_params_parser_init(inspect_params, LLAMA_EXAMPLE_RIGEL_INSPECT);
+        auto legacy = common_params_parser_init(params, LLAMA_EXAMPLE_CLI);
+        bool found = false;
+        for (const auto & option : inspect.options) {
+            for (const auto * arg : option.args) {
+                if (std::string(arg) == "--rigel-profile") { found = true; }
+            }
+        }
+        assert(found);
+        for (const auto & option : legacy.options) {
+            for (const auto * arg : option.args) {
+                assert(std::string(arg).find("--rigel-") != 0);
+            }
+        }
+        assert(params.rigel_profile.empty());
+    }
+
     auto assert_output_limits = [](int32_t n_batch, int32_t n_parallel, int32_t n_draft,
                                    int32_t total, int32_t per_seq) {
         const auto limits = common_speculative_get_output_limits(n_batch, n_parallel, n_draft);

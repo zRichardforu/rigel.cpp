@@ -224,6 +224,12 @@ This PR introduces a **comprehensive** improvement to the download retry mechani
 - **Testing**: Thoroughly tested across multiple scenarios ...
 ````
 
+## Local Rigel development
+
+For this fork, TECHNICAL_SPEC.md is the product authority and CODEX_PROMPT.md scopes implementation phases. P0a/P0b add measurement and advisory memory planning only. Preserve upstream API, native mixed/sharded GGUF, routing and numerical semantics. Never fabricate benchmarks or infer kernel compatibility from model filenames or GPU branding. Count UMA physical memory once; use checked byte arithmetic. Unknown measurements remain unknown. No profile activates silently or changes explicit context, batch, placement or cache settings.
+
+Build optional diagnostics with `cmake -S . -B build -DLLAMA_BUILD_RIGEL=ON`; run `ctest --test-dir build -R 'test-rigel|test-arg-parser' --output-on-failure`. Read docs/rigel/VALIDATION.md for toolchain details and environmental blockers. Hardware gates require actual runs. Keep diffs small and reuse GGML, upstream fit, cache and server infrastructure. Later paging, dispatch and quantization phases require separate validation.
+
 ## Resources
 
 To conserve context space, load these as needed.

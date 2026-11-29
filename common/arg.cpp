@@ -922,7 +922,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         // download calls common_params_handle_models() itself and prints the paths
         ctx_arg.ex == LLAMA_EXAMPLE_DOWNLOAD ||
         // export_graph_ops loads only metadata
-        ctx_arg.ex == LLAMA_EXAMPLE_EXPORT_GRAPH_OPS;
+        ctx_arg.ex == LLAMA_EXAMPLE_EXPORT_GRAPH_OPS ||
+        ctx_arg.ex == LLAMA_EXAMPLE_RIGEL_INSPECT;
 
     if (!skip_model_download) {
         // handle model and download
@@ -1422,6 +1423,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             ctx_arg.options.push_back(std::move(arg));
         }
     };
+
+    add_opt(common_arg({"--rigel-profile"}, "NAME", "advisory memory policy (version 1)",
+        [](common_params & p, const std::string & v) { p.rigel_profile = v; }
+    ).set_examples({LLAMA_EXAMPLE_RIGEL_INSPECT}));
+    add_opt(common_arg({"--rigel-vram-mib"}, "MiB", "explicit device budget",
+        [](common_params & p, const std::string & v) { p.rigel_vram_mib = v; }
+    ).set_examples({LLAMA_EXAMPLE_RIGEL_INSPECT}));
+    add_opt(common_arg({"--rigel-host-mib"}, "MiB", "explicit host budget",
+        [](common_params & p, const std::string & v) { p.rigel_host_mib = v; }
+    ).set_examples({LLAMA_EXAMPLE_RIGEL_INSPECT}));
+    add_opt(common_arg({"--rigel-unified-mib"}, "MiB", "explicit shared physical budget",
+        [](common_params & p, const std::string & v) { p.rigel_unified_mib = v; }
+    ).set_examples({LLAMA_EXAMPLE_RIGEL_INSPECT}));
+    add_opt(common_arg({"--rigel-plan"}, "FILE", "read mandatory allocation estimates from JSON; does not load a model",
+        [](common_params & p, const std::string & v) { p.rigel_plan = v; }
+    ).set_examples({LLAMA_EXAMPLE_RIGEL_INSPECT}));
 
     add_opt(common_arg(
         {"-h", "--help", "--usage"},

@@ -114,6 +114,7 @@ enum llama_example {
     LLAMA_EXAMPLE_DOWNLOAD,
     LLAMA_EXAMPLE_TOKENIZE,
 
+    LLAMA_EXAMPLE_RIGEL_INSPECT,
     LLAMA_EXAMPLE_COUNT,
 };
 
@@ -474,6 +475,11 @@ struct lr_opt {
 struct ggml_opt_optimizer_params common_opt_lr_pars(void * userdata);
 
 struct common_params {
+    std::string rigel_profile;
+    std::string rigel_vram_mib;
+    std::string rigel_host_mib;
+    std::string rigel_unified_mib;
+    std::string rigel_plan;
     int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
     int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
     int32_t n_batch               =  2048; // logical batch size for prompt processing (must be >=32 to use BLAS)

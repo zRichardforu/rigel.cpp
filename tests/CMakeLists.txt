@@ -1,5 +1,16 @@
 find_package(Threads REQUIRED)
 
+if (LLAMA_BUILD_RIGEL)
+    add_executable(test-rigel-memory test-rigel-memory.cpp)
+    target_link_libraries(test-rigel-memory PRIVATE rigel-memory)
+    add_test(NAME test-rigel-memory COMMAND test-rigel-memory)
+    find_package(Python3 COMPONENTS Interpreter)
+    if (Python3_Interpreter_FOUND AND LLAMA_BUILD_TOOLS AND NOT EMSCRIPTEN)
+        add_test(NAME test-rigel-tooling COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/test_rigel_tooling.py $<TARGET_FILE:rigel-inspect>)
+    endif()
+endif()
+
 llama_add_compile_flags()
 
 # Optional args:

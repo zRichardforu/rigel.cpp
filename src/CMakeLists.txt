@@ -1,5 +1,9 @@
 llama_add_compile_flags()
 
+if (LLAMA_BUILD_RIGEL)
+    add_subdirectory(rigel)
+endif()
+
 #
 # libraries
 #
