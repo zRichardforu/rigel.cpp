@@ -1,5 +1,7 @@
 # Rigel P0 tools
 
+For end-to-end configure, build, test, inspector, and Vulkan commands, see [GETTING_STARTED.md](GETTING_STARTED.md).
+
 Use C++17 and the upstream toolchain. No new third-party dependency is required. Python is optional for tooling tests and benchmarks.
 
 ```sh
