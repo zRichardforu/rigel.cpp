@@ -1,4 +1,5 @@
 #include "llama-moe-cache.h"
+#include "ggml-rigel-source.h"
 
 #include "llama-graph.h"
 #include "llama-impl.h"
@@ -950,12 +951,21 @@ struct llama_moe_cache::impl {
             const ggml_tensor * w    = l.experts[ip];
             ggml_tensor       * bank = g.banks[ip];
             const size_t expert_size = w->nb[2];
+            if (rigel_source::is_managed(w)) {
+                std::vector<int32_t> selected, slots;
+                for (const auto & fill : fills) { selected.push_back(fill.expert); slots.push_back(fill.slot); }
+                rigel_source::copy_expert_list(backend, w, bank, selected.data(), slots.data(), selected.size());
+                bytes += selected.size() * expert_size;
+                continue;
+            }
             for (size_t i = 0; i < fills.size();) {
                 size_t n = 1;
                 while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
                     n++;
                 }
-                ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + fills[i].expert*expert_size, fills[i].slot*expert_size, n*expert_size);
+                if (!rigel_source::copy_experts(backend, w, bank, fills[i].expert, n, fills[i].slot)) {
+                    ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + fills[i].expert*expert_size, fills[i].slot*expert_size, n*expert_size);
+                }
                 bytes += n*expert_size;
                 for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
                     if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
@@ -1015,7 +1025,18 @@ struct llama_moe_cache::impl {
                 if (on_cpu) {
                     GGML_ASSERT(std::all_of(actual.begin(), actual.end(), [](uint8_t v) { return v == 0; }));
                 } else {
-                    GGML_ASSERT(std::memcmp(actual.data(), (const uint8_t *) w->data + e*size, size) == 0);
+                    if (rigel_source::is_managed(w)) {
+                        int32_t expert = e;
+                        ggml_tensor selected{};
+                        selected.type = GGML_TYPE_I32; selected.data = &expert;
+                        for (int d = 0; d < 4; ++d) { selected.ne[d] = 1; selected.nb[d] = sizeof(int32_t); }
+                        ggml_rigel_expert_op * raw = nullptr;
+                        if (ggml_rigel_expert_prepare(w, &selected, &raw) != 1) { throw std::runtime_error("expert source audit failed"); }
+                        std::unique_ptr<ggml_rigel_expert_op, decltype(&ggml_rigel_expert_release)> lease(raw, ggml_rigel_expert_release);
+                        GGML_ASSERT(std::memcmp(actual.data(), lease->weight.data, size) == 0);
+                    } else {
+                        GGML_ASSERT(std::memcmp(actual.data(), (const uint8_t *) w->data + e*size, size) == 0);
+                    }
                 }
                 weights++;
                 for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {

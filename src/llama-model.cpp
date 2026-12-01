@@ -1454,6 +1454,9 @@ struct llama_model::impl {
 
     // model memory mapped files
     llama_mmaps mappings;
+#ifdef LLAMA_RIGEL_EXPERT_SOURCE
+    std::shared_ptr<rigel::model_expert_source> rigel_source;
+#endif
 
     // objects representing data potentially being locked in memory
     llama_mlocks mlock_bufs;
@@ -1838,6 +1841,20 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     const int n_layer_all = hparams.n_layer_all;
     const int n_gpu_layers = this->n_gpu_layers();
+#ifdef LLAMA_RIGEL_EXPERT_SOURCE
+    if (rigel::expert_source_requested()) {
+        const char * hybrid = std::getenv("GGML_RIGEL_EXPERT_HYBRID");
+        const bool allow_hybrid = hybrid && std::string(hybrid) == "1";
+        if (hybrid && !allow_hybrid && std::string(hybrid) != "0") { throw std::invalid_argument("GGML_RIGEL_EXPERT_HYBRID must be 0 or 1"); }
+        if (allow_hybrid && (devices.size() != 1 || std::string(ggml_backend_dev_name(devices[0].dev)).find("Vulkan") != 0)) {
+            throw std::invalid_argument("hybrid expert sources require exactly one Vulkan device");
+        }
+        if ((n_gpu_layers != 0 && !allow_hybrid) || !ml.use_mmap || ml.no_alloc || ml.check_tensors || ml.files.size() != 1 || ml.rigel_path.empty() || use_mlock) {
+            throw std::runtime_error("expert source requires CPU-only or explicit Vulkan hybrid, monolithic mmap, fit off, no mlock and no full-tensor validation");
+        }
+        ml.rigel_source = std::make_shared<rigel::model_expert_source>(ml.rigel_path, ml.files[0]->size());
+    }
+#endif
 
     const bool use_mmap_buffer = true;
 
@@ -1998,7 +2015,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_prec_policy(ml);
 
-    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    bool prefetch = true;
+#ifdef LLAMA_RIGEL_EXPERT_SOURCE
+    if (const char * value = std::getenv("GGML_RIGEL_MMAP_PREFETCH")) {
+        if (strcmp(value, "0") && strcmp(value, "1")) { throw std::invalid_argument("GGML_RIGEL_MMAP_PREFETCH must be 0 or 1"); }
+        prefetch = strcmp(value, "0") != 0;
+    }
+#endif
+    ml.init_mappings(prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers
@@ -2149,6 +2173,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+#ifdef LLAMA_RIGEL_EXPERT_SOURCE
+    pimpl->rigel_source = std::move(ml.rigel_source);
+#endif
     if (use_mmap_buffer) {
         for (auto & mapping : ml.mappings) {
             pimpl->mappings.emplace_back(std::move(mapping));

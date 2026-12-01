@@ -14,7 +14,7 @@ import subprocess
 import time
 import urllib.request
 from pathlib import Path
-from telemetry import Monitor, native_log_summary
+from telemetry import Monitor, native_log_summary, snapshot
 
 ROOT = Path(__file__).resolve().parents[2]
 PROMPT = "Explain how a lighthouse helps ships navigate at night. Use clear sentences."
@@ -47,7 +47,7 @@ def summarize(values):
     return {"median": statistics.median(values), "p95": ordered[math.ceil(len(values) * .95) - 1], "count": len(values)}
 
 
-def stream_request(port, body, timeout):
+def stream_request(port, body, timeout, on_first=None):
     req = urllib.request.Request(f"http://127.0.0.1:{port}/completion", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
     start = time.monotonic()
@@ -60,6 +60,8 @@ def stream_request(port, body, timeout):
             item = json.loads(line[6:])
             if item.get("content") and first is None:
                 first = (time.monotonic() - start) * 1000
+                if on_first is not None:
+                    on_first()
             if item.get("stop"):
                 final = item
     if final is None:
@@ -80,6 +82,8 @@ def server_run(args, command, report):
     if args.mode in ("experts", "cache"):
         command += ["--cpu-moe", "--moe-cache-mib", str(args.cache_mib if args.mode == "cache" else 0),
                     "--moe-cache-cpu-share", str(args.cpu_share if args.mode == "cache" else 0)]
+    if args.no_warmup:
+        command += ["--no-warmup"]
     report["command"] = command
     log_path = args.out / "server.log"
     with log_path.open("w", encoding="utf-8") as log:
@@ -100,17 +104,27 @@ def server_run(args, command, report):
                         raise TimeoutError("server startup timed out")
                     time.sleep(.1)
             report["ready_seconds"] = time.monotonic() - start
+            tokens = request(port, "/tokenize", {"content": args.prompt, "add_special": True})["tokens"]
+            report["input_token_ids"] = tokens
             for index in range(args.repeats + 1):
-                body = {"prompt": PROMPT, "n_predict": 128, "seed": args.seed,
+                body = {"prompt": tokens, "n_predict": args.predict, "seed": args.seed,
                         "temperature": 0, "ignore_eos": True, "cache_prompt": False, "stream": args.stream}
-                result, ttft = stream_request(port, body, args.timeout) if args.stream else (request(port, "/completion", body, timeout=args.timeout), None)
+                phase_io = {"start": snapshot(proc.pid)} if args.phase_io else {}
+                def first_token():
+                    if args.phase_io:
+                        phase_io["first_token"] = snapshot(proc.pid)
+                request_start = time.monotonic()
+                result, ttft = stream_request(port, body, args.timeout, first_token) if args.stream else (request(port, "/completion", body, timeout=args.timeout), None)
+                if args.phase_io:
+                    phase_io["end"] = snapshot(proc.pid)
                 timings = result.get("timings", {})
-                sample = {"phase": "first_request" if index == 0 else "warm", "timings": timings,
+                sample = {"phase_io": phase_io or None, "request_start_monotonic": request_start, "request_end_monotonic": time.monotonic(),
+                          "phase": "first_request" if index == 0 else "warm", "timings": timings,
                           "stop_type": result.get("stop_type"), "tokens_predicted": result.get("tokens_predicted"),
                           "ttft_ms": ttft}
                 report["samples"].append(sample)
-                if timings.get("predicted_n") != 128:
-                    raise RuntimeError("request did not generate exactly 128 tokens; see timings")
+                if timings.get("predicted_n") != args.predict:
+                    raise RuntimeError("request did not generate requested token count; see timings")
                 if index:
                     report["decode_tps"].append(timings["predicted_per_second"])
         finally:
@@ -212,7 +226,7 @@ def main():
     parser.add_argument("--binary-source-revision", help="operator-supplied source revision of the tested binary; not inferred from harness checkout")
     parser.add_argument("--hash-model", action="store_true")
     parser.add_argument("--hardware-json", type=Path, help="optional machine/driver/power metadata supplied by operator")
-    parser.add_argument("--repeats", type=int, default=5)
+    parser.add_argument("--repeats", type=int, default=5, help="warm requests after the first request; zero permits a guarded fresh-process pilot")
     parser.add_argument("--context", type=int, default=2048)
     parser.add_argument("--batch", type=int, default=512)
     parser.add_argument("--ubatch", type=int, default=128)
@@ -220,8 +234,12 @@ def main():
     parser.add_argument("--gpu-layers", type=int, default=99)
     parser.add_argument("--cache-mib", type=int, default=0)
     parser.add_argument("--cpu-share", type=float, default=0)
+    parser.add_argument("--prompt", default=PROMPT)
+    parser.add_argument("--predict", type=int, default=128)
     parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--timeout", type=int, default=3600)
+    parser.add_argument("--no-warmup", action="store_true", help="disable native server warmup explicitly")
+    parser.add_argument("--phase-io", action="store_true", help="sample PID counters before request, first content and completion")
     parser.add_argument("--stream", action="store_true", help="measure client time to first nonempty SSE content")
     parser.add_argument("--telemetry-interval", type=float, default=0.2, help="Linux sampling interval in seconds")
     parser.add_argument("--min-available-mib", type=int, help="stop below this system MemAvailable")
@@ -229,6 +247,12 @@ def main():
     parser.add_argument("--max-swap-mib", type=int, help="stop above this benchmark-process VmSwap")
     parser.add_argument("--min-cgroup-headroom-mib", type=int, help="stop below this headroom at any finite cgroup ancestor")
     args = parser.parse_args()
+    if args.mode == "bench" and (args.repeats == 0 or args.predict != 128 or args.prompt != PROMPT):
+        parser.error("bench needs positive repeats; prompt and predict overrides are server-only")
+    if args.phase_io and (not args.stream or args.mode == "bench"):
+        parser.error("phase I/O requires streaming server mode")
+    if args.mode == "bench" and args.no_warmup:
+        parser.error("no-warmup is server-only")
     if args.mode == "bench" and args.stream:
         parser.error("streaming TTFT is available only in server modes")
     if not math.isfinite(args.telemetry_interval) or not 0.05 <= args.telemetry_interval <= 60:
@@ -238,7 +262,7 @@ def main():
         parser.error("memory safety thresholds must be nonnegative")
     args.safety_limits = dict(zip(("min_available_bytes", "max_rss_bytes", "max_swap_bytes", "min_cgroup_headroom_bytes"),
                                  (value * 1024**2 if value is not None else None for value in thresholds)))
-    if min(args.repeats, args.context, args.batch, args.ubatch, args.threads, args.timeout) <= 0:
+    if args.repeats < 0 or min(args.predict, args.context, args.batch, args.ubatch, args.threads, args.timeout) <= 0:
         parser.error("counts and timeout must be positive")
     if args.cache_mib < 0 or not 0 <= args.cpu_share <= 1:
         parser.error("cache MiB must be nonnegative; CPU share must be in [0,1]")
@@ -282,7 +306,7 @@ def main():
               "disk_read_bytes": None, "page_faults": None, "upload_bytes": None, "download_bytes": None,
               "cold_semantics": "first request in fresh process; OS page cache uncontrolled, NOT storage-cold",
               "warm_semantics": "subsequent identical requests in same process with prompt reuse disabled",
-              "prompt_sha256": hashlib.sha256(PROMPT.encode()).hexdigest() if args.mode != "bench" else None,
+              "prompt_sha256": hashlib.sha256(args.prompt.encode()).hexdigest() if args.mode != "bench" else None,
               "environment_policy": "LLAMA_ARG_* removed; backend overrides retained and recorded"}
     try:
         report["model_files"] = [fingerprint(p.resolve(strict=True), args.hash_model) for p in [args.model, *args.shard]]

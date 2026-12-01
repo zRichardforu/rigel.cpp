@@ -13,6 +13,7 @@
 #include "vec.h"
 #include "ops.h"
 #include "ggml.h"
+#include "ggml-rigel-source.h"
 #include "common.h"
 #include "tiled/tiled.h"
 
@@ -511,6 +512,9 @@ struct ggml_threadpool {
     uint32_t     poll;        // Polling level (0 - no polling)
 
     enum ggml_status ec;
+    struct ggml_rigel_expert_op * rigel_op;
+    int rigel_status;
+    bool rigel_enabled;
 };
 
 // Per-thread state
@@ -2026,7 +2030,32 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             } break;
         case GGML_OP_MUL_MAT_ID:
             {
-                ggml_compute_forward_mul_mat_id(params, tensor);
+                if (!params->threadpool->rigel_enabled) {
+                    ggml_compute_forward_mul_mat_id(params, tensor);
+                    break;
+                }
+                if (params->ith == 0) {
+                    params->threadpool->rigel_status = ggml_rigel_expert_prepare(tensor->src[0], tensor->src[2], &params->threadpool->rigel_op);
+                    if (params->threadpool->rigel_status == 1 && (ggml_get_src_scale(tensor, 0) || ggml_get_src_scale(tensor, 1))) {
+                        fprintf(stderr, "rigel_expert_source: scaled operations are not supported\n");
+                        params->threadpool->rigel_status = -1;
+                    }
+                }
+                ggml_barrier(params->threadpool);
+                if (params->threadpool->rigel_status == 0) {
+                    ggml_compute_forward_mul_mat_id(params, tensor);
+                } else if (params->threadpool->rigel_status == 1) {
+                    struct ggml_tensor compact = *tensor;
+                    compact.src[0] = &params->threadpool->rigel_op->weight;
+                    compact.src[2] = &params->threadpool->rigel_op->ids;
+                    ggml_compute_forward_mul_mat_id(params, &compact);
+                }
+                ggml_barrier(params->threadpool);
+                if (params->ith == 0) {
+                    if (params->threadpool->rigel_status < 0) { params->threadpool->ec = GGML_STATUS_FAILED; }
+                    ggml_rigel_expert_release(params->threadpool->rigel_op);
+                    params->threadpool->rigel_op = NULL;
+                }
             } break;
         case GGML_OP_OUT_PROD:
             {
@@ -3304,6 +3333,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             ggml_compute_forward(&params, node);
         }
 
+        if (state->ith == 0 && tp->ec != GGML_STATUS_SUCCESS) {
+            atomic_store_explicit(&tp->abort, node_n + 1, memory_order_relaxed);
+        }
         if (state->ith == 0 && cplan->abort_callback &&
                 cplan->abort_callback(cplan->abort_callback_data)) {
             atomic_store_explicit(&tp->abort, node_n + 1, memory_order_relaxed);
@@ -3485,6 +3517,7 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->stop             = false;
         threadpool->pause            = tpp->paused;
         threadpool->abort            = -1;
+        threadpool->rigel_enabled    = ggml_rigel_expert_active();
         threadpool->workers          = NULL;
         threadpool->n_threads        = tpp->n_threads;
         threadpool->poll             = tpp->poll;
@@ -3570,6 +3603,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         threadpool->cplan            = cplan;
         threadpool->current_chunk    = 0;
         threadpool->abort            = -1;
+        threadpool->rigel_enabled    = ggml_rigel_expert_active();
         threadpool->ec               = GGML_STATUS_SUCCESS;
     }
 

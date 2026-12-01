@@ -84,14 +84,25 @@ def main():
     parser.add_argument("--device", default="Vulkan1")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--cache-mib", type=int, default=512)
+    parser.add_argument("--host-cache-mib", type=int, default=256)
+    parser.add_argument("--batch", type=int, default=512)
+    parser.add_argument("--ubatch", type=int, default=128)
+    parser.add_argument("--flash-attn", choices=("on", "off"), default="off")
+    parser.add_argument("--cpu-share", type=float, default=.95)
+    parser.add_argument("--source-workers", type=int, default=0)
+    parser.add_argument("--source-trace", action="store_true")
     args = parser.parse_args()
-    if args.prefill < 1 or args.threads < 1 or args.cache_mib < 1:
+    if args.prefill < 1 or args.threads < 1 or args.cache_mib < 0 or args.host_cache_mib < 1 or args.batch < 1 or args.ubatch < 1 or not 0 <= args.cpu_share <= 1 or not 0 <= args.source_workers <= 8:
         parser.error("counts must be positive")
     configurations = {"A": (True, False, None), "B": (False, False, None), "C": (False, True, None),
-                      "D": (False, True, 0), "E": (False, True, .5), "F": (False, True, .95), "CPU": (False, False, None)}
+                      "D": (False, True, 0), "E": (False, True, .5), "F": (False, True, .95), "CPU": (False, False, None), "CPU-MMAP": (False, False, None), "CPU-READ": (False, False, None), "HYBRID": (False, False, args.cpu_share), "HYBRID-MMAP": (False, False, args.cpu_share), "HYBRID-READ": (False, False, args.cpu_share)}
     cases = args.cases.split(",")
-    if any(case not in configurations for case in cases) or cases[0] not in ("A", "B", "C"):
-        parser.error("cases must start with an uncached reference A, B or C")
+    if any(case in ("CPU-MMAP", "CPU-READ") for case in cases) and cases[0] != "CPU":
+        parser.error("storage CPU cases require the standard CPU reference first")
+    if any(case in ("HYBRID-MMAP", "HYBRID-READ") for case in cases) and cases[0] != "HYBRID":
+        parser.error("hybrid source cases require HYBRID reference first")
+    if any(case not in configurations for case in cases) or cases[0] not in ("A", "B", "C", "CPU", "HYBRID"):
+        parser.error("cases must start with an uncached reference A, B, C or CPU")
     args.out.mkdir(parents=True, exist_ok=False)
     args.model = args.model.resolve(strict=True)
     report = {"model": fingerprint(args.model, True), "fusion": args.fusion,
@@ -113,6 +124,21 @@ def main():
                     if args.audit_layer < 0:
                         raise ValueError("audit layer must be nonnegative")
                     env["LLAMA_RIGEL_CACHE_AUDIT_LAYER"] = str(args.audit_layer)
+                if case.startswith("CPU"):
+                    env["GGML_RIGEL_MMAP_PREFETCH"] = "0"
+                if case.startswith("HYBRID"):
+                    env.update(GGML_RIGEL_MMAP_PREFETCH="0", GGML_RIGEL_MEMORY_MODE="enforced", GGML_RIGEL_HOST_MIB="11264")
+                    env["GGML_RIGEL_" + args.device.upper() + "_MIB"] = "3584"
+                if case in ("CPU-MMAP", "CPU-READ", "HYBRID-MMAP", "HYBRID-READ"):
+                    if case.startswith("HYBRID"):
+                        env["GGML_RIGEL_EXPERT_HYBRID"] = "1"
+                    env.update(GGML_RIGEL_EXPERT_SOURCE="mmap" if case.endswith("MMAP") else "read",
+                               GGML_RIGEL_EXPERT_MODEL_SHA256=report["model"]["sha256"],
+                               GGML_RIGEL_EXPERT_CACHE_MIB=str(args.host_cache_mib), GGML_RIGEL_MEMORY_MODE="enforced", GGML_RIGEL_HOST_MIB="11264")
+                if case.endswith("READ"):
+                    env["GGML_RIGEL_EXPERT_WORKERS"] = str(args.source_workers)
+                if args.source_trace and case in ("CPU-MMAP", "CPU-READ", "HYBRID-MMAP", "HYBRID-READ"):
+                    env["GGML_RIGEL_EXPERT_TRACE"] = str(directory / "expert-source.trace")
                 if enabled:
                     env["GGML_VK_RIGEL_SCALED_MATMUL"] = "1"
                 if args.fusion == "off":
@@ -121,9 +147,9 @@ def main():
                     env.update(RIGEL_DEBUG_TENSOR_DIR=str(directory / "tensors"), RIGEL_DEBUG_TENSOR_FILTER=args.observe)
                 if args.routers:
                     env["RIGEL_DEBUG_MOE_TRACE"] = str(directory / "experts.jsonl")
-                command = [str(executable), "-m", str(args.model), "--device", "none" if case == "CPU" else args.device,
-                           "--split-mode", "none", "-ngl", "0" if case == "CPU" else "99", "-c", "2048", "-b", "512", "-ub", "128",
-                           "-t", str(args.threads), "--fit", "off", "--no-repack", "-fa", "off", "--no-warmup", "--save-logits",
+                command = [str(executable), "-m", str(args.model), "--device", "none" if case.startswith("CPU") else args.device,
+                           "--split-mode", "none", "-ngl", "0" if case.startswith("CPU") else "99", "-c", "2048", "-b", str(args.batch), "-ub", str(args.ubatch),
+                           "-t", str(args.threads), "--fit", "off", "--no-repack", "-fa", args.flash_attn, "--no-warmup", "--save-logits",
                            "-lm", "mmap", "-p", prompt, "--verbosity", "4", "--cpu-moe", "--moe-cache-mib", str(args.cache_mib if share is not None else 0),
                            "--moe-cache-cpu-share", str(share or 0)]
                 row: dict[str, Any] = {"case": case, "prompt_index": prompt_index, "command": command, "binary": fingerprint(executable, True), "linked_libraries": linked_libraries(executable),
@@ -133,7 +159,7 @@ def main():
                 with (directory / "debug.log").open("w") as log:
                     proc = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
                     monitor = Monitor(proc, directory / "memory.jsonl", {"min_available_bytes": 1024**3,
-                                      "max_rss_bytes": 11264*1024**2, "max_swap_bytes": 512*1024**2}, model_paths=[args.model])
+                                      "max_rss_bytes": 11264*1024**2, "max_swap_bytes": 256*1024**2}, model_paths=[args.model])
                     try:
                         monitor.start()
                         proc.wait(timeout=300)
@@ -175,6 +201,13 @@ def main():
 
                 if case in ("B", "C") and cases[0] == "A" and not all(item["bitwise_equal"] for item in row["comparisons"]):
                     raise RuntimeError("uncached Rigel logits differ from matched pristine reference")
+                if case in ("CPU-MMAP", "CPU-READ", "HYBRID-MMAP", "HYBRID-READ"):
+                    if not all(item["bitwise_equal"] for item in row["comparisons"]):
+                        raise RuntimeError("storage logits differ from matched native reference")
+                    text = (directory / "debug.log").read_text(errors="replace")
+                    summaries = re.findall(r"rigel_expert_source_summary .*operations=(\d+)", text)
+                    if not summaries or not any(int(n) > 0 for n in summaries):
+                        raise RuntimeError("storage source did not execute real expert operations")
                 row["cache_statistics"] = [line for line in (directory / "debug.log").read_text(errors="replace").splitlines()
                                            if re.search(r"(llama_moe_cache|rigel_moe_cache_metrics): .*hits =", line)]
                 print(case, max(x["max_abs_error"] for x in row["comparisons"]), flush=True)

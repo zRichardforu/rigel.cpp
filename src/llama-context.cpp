@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "ggml-rigel-source.h"
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -3127,8 +3128,22 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
-    auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    if (rigel_source_failed) { return GGML_STATUS_FAILED; }
+    ggml_status status;
+    try {
+        status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    } catch (const std::exception & error) {
+        ggml_backend_sched_synchronize(sched.get());
+        rigel_source_failed = true;
+        LLAMA_LOG_ERROR("expert transfer failed; reload context: %s\n", error.what());
+        return GGML_STATUS_FAILED;
+    }
     if (status != GGML_STATUS_SUCCESS) {
+        if (ggml_rigel_expert_active() && (status == GGML_STATUS_FAILED || status == GGML_STATUS_ALLOC_FAILED)) {
+            ggml_backend_sched_synchronize(sched.get());
+            rigel_source_failed = true;
+            LLAMA_LOG_ERROR("expert execution failed; reload context\n");
+        }
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
 
@@ -3212,10 +3227,18 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 continue;
             }
             if (next < e) {
-                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
+                if (!rigel_source::copy_experts(backend, src, dst, next, e - next, next)) {
+                    ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
+                }
             }
             e   += n;
             next = e;
+        }
+
+        if (rigel_source::is_managed(src)) {
+            if (next <= last) { rigel_source::copy_experts(backend, src, dst, next, last + 1 - next, next); }
+            first = last + 1;
+            continue;
         }
 
         // copy a bit extra to ensure there are no NaNs in the padding of the last expert, this is necessary for MMQ in the CUDA backend

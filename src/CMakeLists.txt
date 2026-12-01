@@ -75,6 +75,11 @@ target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 
 find_package(Threads REQUIRED)
 target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads)
+if (LLAMA_BUILD_RIGEL)
+    target_compile_definitions(llama PRIVATE LLAMA_RIGEL_EXPERT_SOURCE)
+    target_link_libraries(llama PRIVATE rigel-memory)
+    target_include_directories(llama PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+endif()
 
 if (BUILD_SHARED_LIBS)
     set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)

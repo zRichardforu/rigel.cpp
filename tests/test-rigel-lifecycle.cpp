@@ -6,6 +6,11 @@
 #include <iostream>
 int main(int argc, char ** argv) {
     if (argc < 3) { return 2; }
+    uint64_t cache_mib = 64;
+    if (argc > 4) {
+        try { cache_mib = std::stoull(argv[4]); } catch (...) { return 2; }
+        if (cache_mib > 4096) { return 2; }
+    }
     ggml_backend_load_all();
     llama_backend_init();
     auto * device = ggml_backend_dev_by_name(argv[2]);
@@ -22,7 +27,7 @@ int main(int argc, char ** argv) {
         for (int j = 0; j < 2; ++j) {
             auto cp = llama_context_default_params();
             cp.n_ctx = 256; cp.n_batch = 32; cp.n_ubatch = 32;
-            if (argc > 3) { cp.n_ctx = 2048; cp.n_batch = 512; cp.n_ubatch = 128; cp.moe_cache_size = 64*1024*1024; cp.moe_cache_cpu_share = .95f; }
+            if (argc > 3) { cp.n_ctx = 2048; cp.n_batch = 512; cp.n_ubatch = 128; cp.moe_cache_size = cache_mib*1024*1024; cp.moe_cache_cpu_share = .95f; }
             cp.n_threads = 4; cp.n_threads_batch = 4;
             auto * ctx = llama_init_from_model(model, cp);
             if (!ctx) { llama_model_free(model); return 5; }

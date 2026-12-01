@@ -194,6 +194,7 @@ add_library(ggml-base
             ggml.cpp
             ggml-alloc.c
             ggml-rigel-budget.cpp
+            ggml-rigel-source.cpp
             ggml-backend.cpp
             ggml-backend-meta.cpp
             ggml-opt.cpp

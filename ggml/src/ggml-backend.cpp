@@ -11,6 +11,7 @@
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
 #include "ggml-rigel-budget.h"
+#include "ggml-rigel-source.h"
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
 
@@ -2205,6 +2206,10 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
         sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
         return false;
+    }
+
+    if (rigel_source::is_managed(input)) {
+        throw std::runtime_error("unsupported whole-bank expert source transfer; use the validated selected-expert path");
     }
 
     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events

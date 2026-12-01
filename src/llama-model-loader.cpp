@@ -560,6 +560,9 @@ llama_model_loader::llama_model_loader(
     }
 
     tensor_buft_overrides = param_tensor_buft_overrides_p;
+#ifdef LLAMA_RIGEL_EXPERT_SOURCE
+    rigel_path = fname;
+#endif
 
     this->use_mmap      = load_mode == LLAMA_LOAD_MODE_MMAP || load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK || load_mode == LLAMA_LOAD_MODE_AUTO;
     this->use_direct_io = load_mode == LLAMA_LOAD_MODE_DIRECT_IO;
@@ -1182,14 +1185,14 @@ ggml_backend_buffer_type_t llama_model_loader::lazy_read::buft() {
     return ggml_backend_dev_buffer_type(cpu_dev);
 }
 
-bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w) {
-    if (mode == LLAMA_LAZY_MODE_OFF) {
+bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w, bool force) {
+    if (!force && mode == LLAMA_LAZY_MODE_OFF) {
         return false;
     }
 
     // do not lazy-read small tensors, it has significant overhead and is not worth it
     constexpr size_t auto_min_size = 4ull * 1024 * 1024 * 1024;
-    if (mode != LLAMA_LAZY_MODE_ON && ggml_nbytes(t) <= auto_min_size) {
+    if (!force && mode != LLAMA_LAZY_MODE_ON && ggml_nbytes(t) <= auto_min_size) {
         return false;
     }
 
@@ -1497,9 +1500,17 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return NULL;
     }
 
+#ifdef LLAMA_RIGEL_EXPERT_SOURCE
+    if (rigel_source && llm_tensor_info_for(tn.tensor).op == GGML_OP_MUL_MAT_ID &&
+        tn.suffix && strcmp(tn.suffix, "weight") == 0 && cur->ne[2] > 1) {
+        is_lazy = lazy.add(tn.str(), cur, &require_weight(tn.str().c_str()), true);
+        if (!is_lazy) { throw std::runtime_error("expert source requires mmap metadata support"); }
+        rigel_tensors.insert(tn.str());
+    }
+#endif
     if (flags & TENSOR_READ_LAZY) {
         // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
-        is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
+        is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str())) || is_lazy;
     }
 
     ggml_tensor t_meta = *cur;
@@ -1904,6 +1915,9 @@ bool llama_model_loader::load_all_data(
             GGML_ASSERT(buf_mmap || cur->data); // either we have a buffer to allocate the tensor in, or it is already allocated
             if (buf_mmap && cur->data == nullptr) {
                 ggml_backend_tensor_alloc(buf_mmap, cur, data);
+#ifdef LLAMA_RIGEL_EXPERT_SOURCE
+                if (rigel_source && rigel_tensors.count(cur->name)) { rigel_source->add(metadata, cur); }
+#endif
 
                 // locking a lazy tensor would fault all of it in, which is what lazy avoids
                 if (lmlocks && !lazy.has(cur)) {
