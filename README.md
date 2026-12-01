@@ -76,6 +76,8 @@ llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
 #### Development
 
 - [How to build](docs/build.md)
+- [Rigel build and run guide](docs/rigel/GETTING_STARTED.md)
+- [Rigel overview and tools](docs/rigel/README.md)
 - [Running on Docker](docs/docker.md)
 - [Build on Android](docs/android.md)
 - [Multi-GPU usage](docs/multi-gpu.md)
