@@ -8,6 +8,7 @@ inline std::ostream & operator<<(std::ostream & os, vk::Buffer buffer) {
 // shared globals
 extern ggml_backend_buffer_type_i ggml_backend_vk_buffer_type_interface;
 extern bool vk_memory_logger_enabled;
+std::string ggml_vk_rigel_heap_snapshot(const vk::PhysicalDevice & physical);
 extern bool vk_perf_logger_enabled;
 extern bool vk_perf_logger_concurrent;
 extern bool vk_enable_sync_logger;

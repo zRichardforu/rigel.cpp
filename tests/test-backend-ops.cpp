@@ -6848,7 +6848,7 @@ struct test_mul_mat_id : public test_case {
     const int64_t m_v; // rows of as in memory, the experts of as are strided for m_v > m, no view for m_v == 0
     const bool ids_offset;
     const bool skip; // set some ids to a negative value
-    const int scale_gran; // weight scale granularity: 0=default, 1=per-expert scalar, 2=per-channel-per-expert
+    const int scale_gran; // weight scale granularity: 0=default, 1=per-expert scalar, 2=per-channel-per-expert, 3=per-tensor
     const bool scale_view;
 
     std::string vars() override {
@@ -6906,7 +6906,9 @@ struct test_mul_mat_id : public test_case {
         ggml_set_name(b, "b");
 
         ggml_tensor * s = nullptr;
-        if (scale_gran == 2) {
+        if (scale_gran == 3) {
+            s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+        } else if (scale_gran == 2) {
             s = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, n_mats);
         } else if (scale_gran == 1 || ggml_needs_scale(type_a)) {
             s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_mats);
@@ -6945,6 +6947,134 @@ struct test_mul_mat_id : public test_case {
     void reinit_perf_iter(ggml_context * ctx) override {
         init_mul_mat_id_ids(ctx, n_mats, skip);
     }
+};
+
+static void init_scaled_reference_tensors(ggml_context * ctx, int n_expert) {
+    ggml_tensor * scale = ggml_get_tensor(ctx, "s");
+    while (scale && scale->view_src) { scale = scale->view_src; }
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+        if (t->view_src) { continue; }
+        const size_t n = ggml_nelements(t);
+        if (t->type == GGML_TYPE_I32) {
+            std::vector<int32_t> ids(n);
+            for (size_t i = 0; i < n; ++i) {
+                ids[i] = i % 7 == 6 ? -1 : i % 3 == 0 ? 0 : (int32_t) ((2*(i/2) + 1) % n_expert);
+            }
+            ggml_backend_tensor_set(t, ids.data(), 0, n*sizeof(int32_t));
+        } else {
+            std::vector<float> values(n);
+            for (size_t i = 0; i < n; ++i) {
+                values[i] = t == scale ? 0.25f*((int) (i % 7) - 3) : 0.0625f*((int) ((i*17) % 29) - 14);
+            }
+            if (t->type == GGML_TYPE_F32) {
+                ggml_backend_tensor_set(t, values.data(), 0, n*sizeof(float));
+            } else {
+                std::vector<float> importance(t->ne[0], 1.0f);
+                std::vector<uint8_t> packed(ggml_nbytes(t));
+                ggml_quantize_chunk(t->type, values.data(), packed.data(), 0, ggml_nrows(t), t->ne[0], importance.data());
+                ggml_backend_tensor_set(t, packed.data(), 0, packed.size());
+            }
+        }
+    }
+    if (ggml_tensor * storage = ggml_get_tensor(ctx, "scale_storage")) {
+        std::vector<float> prefix(storage->ne[0], NAN);
+        ggml_backend_tensor_set(storage, prefix.data(), 0, prefix.size()*sizeof(float));
+    }
+}
+
+struct test_moe_cache_scale_identity : public test_case {
+    const ggml_type type;
+    const int state;
+    const int granularity;
+    std::vector<float> expected;
+
+    test_moe_cache_scale_identity(ggml_type type, int state, int granularity) : type(type), state(state), granularity(granularity) {}
+    std::string vars() override {
+        return "cache_scale_identity=1,type=" + std::string(ggml_type_name(type)) + ",state=" + std::to_string(state) + ",granularity=" + std::to_string(granularity);
+    }
+    double max_nmse_err() override { return 5e-4; }
+    double err(const float * a, const float * b, size_t n) override {
+        if (n == expected.size()) { return std::max(nmse(expected.data(), a, n), nmse(expected.data(), b, n)); }
+        return nmse(a, b, n);
+    }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * host = ggml_new_tensor_3d(ctx, type, 256, 33, 6); ggml_set_name(host, "identity_host");
+        auto * bank = ggml_new_tensor_3d(ctx, type, 256, 33, 4); ggml_set_name(bank, "identity_bank");
+        auto * hs = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, granularity == 1 ? 1 : 33, 6);
+        auto * bs = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, granularity == 1 ? 1 : 33, 4);
+        if (granularity == 1) { hs = ggml_reshape_1d(ctx, hs, 6); bs = ggml_reshape_1d(ctx, bs, 4); }
+        ggml_set_name(hs, "identity_host_scale"); ggml_set_name(bs, "identity_bank_scale");
+        auto * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 2, 7); ggml_set_name(input, "identity_input");
+        auto * gpu_ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, 7); ggml_set_name(gpu_ids, "identity_gpu_ids");
+        auto * cpu_ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, 7); ggml_set_name(cpu_ids, "identity_cpu_ids");
+        auto * routing = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 2, 7); ggml_set_name(routing, "identity_routing");
+        auto * gpu = ggml_mul_mat_id_ext(ctx, bank, input, gpu_ids, bs, nullptr);
+        auto * cpu = ggml_mul_mat_id_ext(ctx, host, input, cpu_ids, hs, nullptr);
+        auto * weighted = ggml_mul(ctx, ggml_add(ctx, gpu, cpu), routing);
+        return ggml_sum_rows(ctx, ggml_reshape_2d(ctx, weighted, 66, 7));
+    }
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        auto tensor = [ctx](const char * name) { return ggml_get_tensor(ctx, name); };
+        auto * host = tensor("identity_host"); auto * bank = tensor("identity_bank");
+        std::vector<float> values(256*33*6);
+        for (int e = 0; e < 6; ++e) {
+            for (int r = 0; r < 33; ++r) {
+                for (int k = 0; k < 256; ++k) { values[(e*33+r)*256+k] = .03125f*(3*(e+1) + r%7 - k%5); }
+            }
+        }
+        std::vector<uint8_t> packed(ggml_nbytes(host));
+        std::vector<float> importance(256, 1.0f);
+        ggml_quantize_chunk(type, values.data(), packed.data(), 0, 33*6, 256, importance.data());
+        ggml_backend_tensor_set(host, packed.data(), 0, packed.size());
+        if (type != GGML_TYPE_F32) { ggml_get_type_traits(type)->to_float(packed.data(), values.data(), values.size()); }
+        const int slot_expert[2] = {state == 0 ? 5 : state == 1 ? 3 : 0, state == 2 ? 4 : 1};
+        std::vector<uint8_t> bank_bytes(ggml_nbytes(bank), 0);
+        for (int slot = 0; slot < 2; ++slot) { memcpy(bank_bytes.data() + slot*bank->nb[2], packed.data() + slot_expert[slot]*host->nb[2], bank->nb[2]); }
+        ggml_backend_tensor_set(bank, bank_bytes.data(), 0, bank_bytes.size());
+        const int channels = granularity == 1 ? 1 : 33;
+        std::vector<float> host_scale(channels*6), bank_scale(channels*4, 0.0f);
+        for (int e = 0; e < 6; ++e) {
+            for (int r = 0; r < channels; ++r) { host_scale[e*channels+r] = .125f*(e+1) + .03125f*(r%5); }
+        }
+        for (int slot = 0; slot < 2; ++slot) { std::copy_n(host_scale.data() + slot_expert[slot]*channels, channels, bank_scale.data() + slot*channels); }
+        ggml_backend_tensor_set(tensor("identity_host_scale"), host_scale.data(), 0, host_scale.size()*sizeof(float));
+        ggml_backend_tensor_set(tensor("identity_bank_scale"), bank_scale.data(), 0, bank_scale.size()*sizeof(float));
+        std::vector<float> input(256*2*7, 0.0f), routing(2*7);
+        std::vector<int32_t> gpu_ids(2*7), cpu_ids(2*7);
+        expected.assign(7, 0.0f);
+        for (int token = 0; token < 7; ++token) {
+            for (int k = 0; k < 2; ++k) {
+                const int choices[3] = {3, 4, 1};
+                const int e = token == 6 && k == 1 ? -1 : state == 0 ? ((token+k)%2 ? 1 : 5) : state == 1 ? choices[(token+k)%3] : ((token+k)%2 ? 5 : 2);
+                const int index = token*2+k, column = index*17%256;
+                input[index*256+column] = 1.0f;
+                routing[index] = k == 0 ? .25f : .75f;
+                const int slot = e == slot_expert[0] ? 0 : e == slot_expert[1] ? 1 : -1;
+                gpu_ids[index] = e < 0 ? -1 : slot >= 0 ? slot : 2+e%2;
+                cpu_ids[index] = e >= 0 && slot < 0 ? e : -1;
+                if (e >= 0) {
+                    for (int r = 0; r < 33; ++r) { expected[token] += values[(e*33+r)*256+column]*host_scale[e*channels+(channels == 1 ? 0 : r)]*routing[index]; }
+                }
+            }
+        }
+        ggml_backend_tensor_set(tensor("identity_input"), input.data(), 0, input.size()*sizeof(float));
+        ggml_backend_tensor_set(tensor("identity_routing"), routing.data(), 0, routing.size()*sizeof(float));
+        ggml_backend_tensor_set(tensor("identity_gpu_ids"), gpu_ids.data(), 0, gpu_ids.size()*sizeof(int32_t));
+        ggml_backend_tensor_set(tensor("identity_cpu_ids"), cpu_ids.data(), 0, cpu_ids.size()*sizeof(int32_t));
+    }
+};
+
+struct test_mul_mat_scaled_reference : public test_mul_mat {
+    using test_mul_mat::test_mul_mat;
+    std::string vars() override { return test_mul_mat::vars() + ",scaled_reference=1"; }
+    void initialize_tensors(ggml_context * ctx) override { init_scaled_reference_tensors(ctx, 1); }
+};
+
+struct test_mul_mat_id_scaled_reference : public test_mul_mat_id {
+    using test_mul_mat_id::test_mul_mat_id;
+    std::string vars() override { return test_mul_mat_id::vars() + ",scaled_reference=1"; }
+    void initialize_tensors(ggml_context * ctx) override { init_scaled_reference_tensors(ctx, n_mats); }
 };
 
 // MUL_MAT_ID with expert ids repeated within a token's row
@@ -13545,6 +13675,39 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int64_t k : {16, 32, 48}) {
             for (int64_t n : {9, 33, 128}) {
                 test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 100, n, k, {1, 1}, {1, 1}));
+            }
+        }
+    }
+
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_IQ1_M, GGML_TYPE_IQ4_NL}) {
+        for (int state : {0, 1, 2}) {
+            for (int granularity : {1, 2}) { test_cases.emplace_back(new test_moe_cache_scale_identity(type, state, granularity)); }
+        }
+    }
+
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ4_NL}) {
+        for (int granularity : {1, 2}) {
+            for (int64_t batch : {1, 4, 17}) {
+                for (bool view : {false, true}) {
+                    if (granularity == 1) {
+                        test_cases.emplace_back(new test_mul_mat_id_scaled_reference(type, GGML_TYPE_F32, 4, 4, true,
+                            33, batch, 256, 0, true, true, 3, view));
+                    }
+                    test_cases.emplace_back(new test_mul_mat_scaled_reference(type, GGML_TYPE_F32, 33, batch, 256,
+                        std::array<int64_t, 2>{2, 1}, std::array<int64_t, 2>{1, 1}, std::array<int64_t, 4>{0, 1, 2, 3},
+                        0, 1, false, 0, 0, 0, false, granularity, view));
+                    test_cases.emplace_back(new test_mul_mat_id_scaled_reference(type, GGML_TYPE_F32, 4, 4, true,
+                        33, batch, 256, 0, true, true, granularity, view));
+                }
+            }
+        }
+    }
+
+    for (ggml_type type : {GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_0, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_Q2_K}) {
+        for (int granularity : {1, 2}) {
+            for (int64_t batch : {1, 4}) {
+                test_cases.emplace_back(new test_mul_mat_id_scaled_reference(type, GGML_TYPE_F32, 4, 4, false,
+                    33, batch, 256, 0, true, true, granularity, true));
             }
         }
     }

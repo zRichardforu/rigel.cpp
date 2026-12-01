@@ -1,3 +1,5 @@
+#include "ggml-rigel-budget.h"
+#include <new>
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cpu.h"
@@ -97,6 +99,7 @@ static bool ggml_backend_cpu_is_extra_buffer_type(ggml_backend_buffer_type_t buf
 // CPU backend - backend (stream)
 
 struct ggml_backend_cpu_context {
+    rigel_budget::charge work_charge;
     int                 n_threads;
     ggml_threadpool_t   threadpool;
 
@@ -123,6 +126,7 @@ static void ggml_backend_cpu_free(ggml_backend_t backend) {
 }
 
 struct ggml_backend_plan_cpu {
+    rigel_budget::charge work_charge;
     struct ggml_cplan cplan;
     struct ggml_cgraph cgraph;
 };
@@ -136,13 +140,16 @@ static ggml_backend_graph_plan_t ggml_backend_cpu_graph_plan_create(ggml_backend
     cpu_plan->cgraph = *cgraph; // FIXME: deep copy
 
     if (cpu_plan->cplan.work_size > 0) {
-        cpu_plan->cplan.work_data = new uint8_t[cpu_plan->cplan.work_size];
+        try { cpu_plan->work_charge.reserve("host", "cpu-plan-workspace", cpu_plan->cplan.work_size); }
+        catch (const std::exception & e) { GGML_LOG_ERROR("%s\n", e.what()); delete cpu_plan; return nullptr; }
+        cpu_plan->cplan.work_data = new (std::nothrow) uint8_t[cpu_plan->cplan.work_size];
         if (cpu_plan->cplan.work_data == NULL) {
             delete cpu_plan;
             return NULL;
         }
     }
 
+    cpu_plan->work_charge.commit(cpu_plan->cplan.work_size);
     cpu_plan->cplan.abort_callback      = cpu_ctx->abort_callback;
     cpu_plan->cplan.abort_callback_data = cpu_ctx->abort_callback_data;
     cpu_plan->cplan.use_ref             = cpu_ctx->use_ref;
@@ -174,11 +181,18 @@ static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, s
 
     if (cpu_ctx->work_size < cplan.work_size) {
         delete[] cpu_ctx->work_data;
-        cpu_ctx->work_data = new uint8_t[cplan.work_size];
+        cpu_ctx->work_data = nullptr;
+        cpu_ctx->work_size = 0;
+        cpu_ctx->work_charge.reset();
+        try { cpu_ctx->work_charge.reserve("host", "cpu-workspace", cplan.work_size); }
+        catch (const std::exception & e) { GGML_LOG_ERROR("%s\n", e.what()); return GGML_STATUS_ALLOC_FAILED; }
+        cpu_ctx->work_data = new (std::nothrow) uint8_t[cplan.work_size];
         if (cpu_ctx->work_data == NULL) {
+            cpu_ctx->work_charge.reset();
             cpu_ctx->work_size = 0;
             return GGML_STATUS_ALLOC_FAILED;
         }
+        cpu_ctx->work_charge.commit(cplan.work_size);
         cpu_ctx->work_size = cplan.work_size;
     }
     cplan.work_data = (uint8_t *)cpu_ctx->work_data;

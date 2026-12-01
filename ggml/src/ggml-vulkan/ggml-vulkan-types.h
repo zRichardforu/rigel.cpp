@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml-vulkan.h"
+#include "ggml-rigel-budget.h"
 
 #include <vulkan/vulkan_core.h>
 
@@ -894,6 +895,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_multi_add_rms[MAX_FUSED_ADDS];
 
     vk_pipeline pipeline_add_id_f32;
+    vk_pipeline pipeline_rigel_mul_mat_scale;
 
     vk_pipeline pipeline_concat_i8, pipeline_concat_i16, pipeline_concat_i32, pipeline_concat_i64;
     vk_pipeline pipeline_concat_transpose_i8, pipeline_concat_transpose_i16, pipeline_concat_transpose_i32;
@@ -1097,12 +1099,17 @@ inline void vk_command_pool::destroy(vk::Device& device) {
     cmd_buffers.clear();
 }
 
+void ggml_vk_rigel_memory_event(const vk_device & device, vk::Buffer buffer, size_t size, bool imported, bool allocation, uint64_t id) noexcept;
+
 struct vk_buffer_struct {
+    rigel_budget::charge rigel_charge;
     vk::Buffer buffer = VK_NULL_HANDLE;
     vk::DeviceMemory device_memory = VK_NULL_HANDLE;
     vk::MemoryPropertyFlags memory_property_flags;
     void * ptr;
     size_t size = 0;
+    bool rigel_imported_host = false;
+    uint64_t rigel_allocation_id = 0;
     vk::DeviceAddress bda_addr {};
 
     vk_device device;
@@ -1115,8 +1122,10 @@ struct vk_buffer_struct {
 
         // bump before destroying, so a thread that sees the buffer gone also sees the new count
         device->buffer_destroy_count.fetch_add(1, std::memory_order_release);
-        device->device.freeMemory(device_memory);
-        device->device.destroyBuffer(buffer);
+        if (buffer) { device->device.destroyBuffer(buffer); }
+        if (device_memory) { device->device.freeMemory(device_memory); }
+        rigel_charge.reset();
+        ggml_vk_rigel_memory_event(device, buffer, size, rigel_imported_host, false, rigel_allocation_id);
     }
 };
 
@@ -1400,6 +1409,7 @@ struct ggml_backend_vk_buffer_context {
 };
 
 struct vk_host_allocation {
+    uint64_t rigel_budget_id = 0;
     void *    base = nullptr;
     size_t    size = 0;
     vk_buffer views[GGML_VK_MAX_DEVICES];  // indexed by device->idx; null = not (yet) mapped here

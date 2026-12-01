@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+namespace rigel_budget { class ledger; }
+
 namespace rigel {
 
 enum topology { TOPOLOGY_UNKNOWN, TOPOLOGY_DISCRETE, TOPOLOGY_UNIFIED, TOPOLOGY_HYBRID, TOPOLOGY_HOST_ONLY };
@@ -61,7 +63,11 @@ struct device_info {
     bool host_buffer;
     bool buffer_from_host_ptr;
     bool events;
+    std::string vulkan_heaps_json;
+    std::string available_source;
 };
+
+void configure_managed_plan(rigel_budget::ledger & ledger, const plan & plan, const std::string & device_pool);
 
 uint64_t checked_add(uint64_t a, uint64_t b);
 uint64_t align_up(uint64_t size, uint64_t alignment);

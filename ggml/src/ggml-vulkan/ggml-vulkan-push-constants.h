@@ -538,6 +538,19 @@ struct vk_op_topk_moe_push_constants {
     float output_bias;
 };
 
+struct vk_rigel_mul_mat_scale_push_constants {
+    uint32_t ne0;
+    uint32_t ne1;
+    uint32_t channel_stride;
+    uint32_t expert_stride;
+    uint32_t ids_nb0;
+    uint32_t ids_nb1;
+    uint32_t scale_base;
+    uint32_t ids_base;
+    uint32_t dst_base;
+    uint32_t use_ids;
+};
+
 struct vk_op_add_id_push_constants {
     uint32_t ne0;
     uint32_t ne1;

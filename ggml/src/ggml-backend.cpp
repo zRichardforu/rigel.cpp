@@ -10,6 +10,7 @@
 
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
+#include "ggml-rigel-budget.h"
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
 
@@ -244,7 +245,8 @@ ggml_backend_buffer_t ggml_backend_buffer_init(
         /* .buft      = */ buft,
         /* .context   = */ context,
         /* .size      = */ size,
-        /* .usage     = */ GGML_BACKEND_BUFFER_USAGE_ANY
+        /* .usage     = */ GGML_BACKEND_BUFFER_USAGE_ANY,
+        /* .rigel_budget_id = */ 0
     };
 
     return buffer;
@@ -2918,6 +2920,7 @@ static void * ggml_backend_cpu_buffer_get_base(ggml_backend_buffer_t buffer) {
 static void ggml_backend_cpu_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     GGML_ASSERT(buffer);
     ggml_aligned_free(buffer->context, buffer->size);
+    if (buffer->rigel_budget_id) { rigel_budget::runtime().release(buffer->rigel_budget_id); rigel_budget::event("release", buffer->rigel_budget_id, "host", "cpu-buffer", 0); }
 }
 
 static void ggml_backend_cpu_buffer_memset_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
@@ -3002,6 +3005,9 @@ static const char * ggml_backend_cpu_buffer_type_get_name(ggml_backend_buffer_ty
 }
 
 static ggml_backend_buffer_t ggml_backend_cpu_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    rigel_budget::charge charge;
+    try { charge.reserve("host", "cpu-buffer", size); }
+    catch (const std::exception & e) { GGML_LOG_ERROR("%s\n", e.what()); return nullptr; }
     void * data = ggml_aligned_malloc(size);
 
     if (data == NULL) {
@@ -3009,7 +3015,12 @@ static ggml_backend_buffer_t ggml_backend_cpu_buffer_type_alloc_buffer(ggml_back
         return NULL;
     }
 
-    return ggml_backend_buffer_init(buft, ggml_backend_cpu_buffer_i, data, size);
+    try {
+        auto * buffer = ggml_backend_buffer_init(buft, ggml_backend_cpu_buffer_i, data, size);
+        charge.commit(size);
+        buffer->rigel_budget_id = charge.detach();
+        return buffer;
+    } catch (...) { ggml_aligned_free(data, size); throw; }
 }
 
 static size_t ggml_backend_cpu_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {

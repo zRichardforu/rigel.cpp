@@ -1,0 +1,29 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(binding = 0) readonly buffer S { float scales[]; };
+layout(binding = 1) readonly buffer I { int ids[]; };
+layout(binding = 2) buffer D { float dst[]; };
+layout(push_constant) uniform Parameters {
+    uint ne0;
+    uint ne1;
+    uint channel_stride;
+    uint expert_stride;
+    uint ids_nb0;
+    uint ids_nb1;
+    uint scale_base;
+    uint ids_base;
+    uint dst_base;
+    uint use_ids;
+} p;
+
+void main() {
+    uint i0 = gl_GlobalInvocationID.x;
+    if (i0 >= p.ne0) { return; }
+    uint i1 = gl_WorkGroupID.y;
+    uint i2 = gl_WorkGroupID.z;
+    int expert = p.use_ids != 0 ? ids[p.ids_base + i1*p.ids_nb0 + i2*p.ids_nb1] : 0;
+    if (expert < 0) { return; }
+    uint index = p.dst_base + i0 + p.ne0*(i1 + p.ne1*i2);
+    dst[index] *= scales[p.scale_base + i0*p.channel_stride + uint(expert)*p.expert_stride];
+}

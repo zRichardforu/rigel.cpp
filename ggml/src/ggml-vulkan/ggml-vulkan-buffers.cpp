@@ -87,6 +87,8 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
     }
 
     buf->buffer = device->device.createBuffer(buffer_create_info);
+    buf->device = device;
+    buf->size = size;
 
     vk::MemoryRequirements mem_req = device->device.getBufferMemoryRequirements(buf->buffer);
 
@@ -107,6 +109,7 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
         } catch (vk::SystemError& e) {
             GGML_LOG_WARN("ggml_vulkan: Failed getMemoryHostPointerPropertiesEXT (%s)\n", e.what());
             device->device.destroyBuffer(buf->buffer);
+            buf->buffer = nullptr;
             return {};
         }
         vk::PhysicalDeviceMemoryProperties mem_props = device->physical_device.getMemoryProperties();
@@ -131,6 +134,7 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
         if (memory_type_idx == 32) {
             GGML_LOG_WARN("ggml_vulkan: Memory type for host allocation not found\n");
             device->device.destroyBuffer(buf->buffer);
+            buf->buffer = nullptr;
             return {};
         }
 
@@ -156,16 +160,29 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
             bool done = false;
 
             for (auto mtype_it = memory_type_indices.begin(); mtype_it != memory_type_indices.end(); mtype_it++) {
+                bool budget_rejected = false;
                 try {
+                    const bool local = bool(mem_props.memoryTypes[*mtype_it].propertyFlags & vk::MemoryPropertyFlagBits::eDeviceLocal);
+                    try {
+                        buf->rigel_charge.reserve(local && !device->uma ? device->name : "host", "vulkan-backing", mem_req.size);
+                    } catch (const std::exception & e) {
+                        GGML_LOG_ERROR("%s\n", e.what());
+                        budget_rejected = true;
+                        throw vk::OutOfDeviceMemoryError(e.what());
+                    }
                     buf->device_memory = device->device.allocateMemory({ mem_req.size, *mtype_it, &mem_flags_info });
+                    buf->rigel_charge.commit(mem_req.size);
                     buf->memory_property_flags = mem_props.memoryTypes[*mtype_it].propertyFlags;
                     done = true;
                     break;
                 } catch (const vk::SystemError& e) {
+                    buf->rigel_charge.reset();
+                    if (budget_rejected) { throw; }
                     // loop and retry
                     // during last attempt throw the exception
                     if (it + 1 == req_flags_list.end() && mtype_it + 1 == memory_type_indices.end()) {
                         device->device.destroyBuffer(buf->buffer);
+                        buf->buffer = nullptr;
                         throw e;
                     }
                 }
@@ -179,6 +196,7 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
 
     if (!buf->device_memory) {
         device->device.destroyBuffer(buf->buffer);
+            buf->buffer = nullptr;
         throw vk::OutOfDeviceMemoryError("No suitable memory type found");
     }
 
@@ -203,6 +221,12 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
     }
 
     device->memory_logger->log_allocation(buf, size);
+    buf->rigel_imported_host = import_ptr != nullptr;
+    if (const char * enabled = getenv("GGML_VK_RIGEL_MEMORY_LOG"); enabled && strcmp(enabled, "1") == 0) {
+        static std::atomic<uint64_t> next_id{1};
+        buf->rigel_allocation_id = next_id.fetch_add(1, std::memory_order_relaxed);
+        ggml_vk_rigel_memory_event(device, buf->buffer, size, buf->rigel_imported_host, true, buf->rigel_allocation_id);
+    }
 
     return buf;
 }
@@ -286,18 +310,25 @@ void * ggml_vk_host_malloc(size_t size) {
 
     if (vk_instance.multi_device) {
         const size_t align      = std::max<size_t>(vk_instance.host_import_alignment, TENSOR_ALIGNMENT);
+        if (size > SIZE_MAX - (align - 1)) { return nullptr; }
         const size_t alloc_size = (size + align - 1) / align * align;
+        rigel_budget::charge charge;
+        try { charge.reserve("host", "vulkan-host-owned", alloc_size); }
+        catch (const std::exception & e) { GGML_LOG_ERROR("%s\n", e.what()); return nullptr; }
 
         void * ptr = portable_aligned_malloc(align, alloc_size);
         if (ptr == nullptr) {
             return nullptr;
         }
+        charge.commit(alloc_size);
         vk_host_allocation entry;
         entry.base = ptr;
         entry.size = alloc_size;
 
         std::unique_lock<std::shared_mutex> guard(vk_instance.host_allocations_mutex);
-        vk_instance.host_allocations.push_back(std::move(entry));
+        try { vk_instance.host_allocations.push_back(std::move(entry)); }
+        catch (...) { portable_aligned_free(ptr); throw; }
+        vk_instance.host_allocations.back().rigel_budget_id = charge.detach();
         return ptr;
     }
 
@@ -350,6 +381,10 @@ void ggml_vk_host_free(void * ptr) {
     }
     if (vk_instance.multi_device) {
         portable_aligned_free(entry.base);
+        if (entry.rigel_budget_id) {
+            rigel_budget::runtime().release(entry.rigel_budget_id);
+            rigel_budget::event("release", entry.rigel_budget_id, "host", "vulkan-host-owned", 0);
+        }
     }
 }
 

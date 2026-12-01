@@ -85,6 +85,7 @@ extern "C" {
         void * context;
         size_t size;
         enum ggml_backend_buffer_usage usage;
+        uint64_t rigel_budget_id;
     };
 
     GGML_API ggml_backend_buffer_t ggml_backend_buffer_init(

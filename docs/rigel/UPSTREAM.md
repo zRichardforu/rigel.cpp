@@ -4,6 +4,8 @@ The starting source revision is `f6d944f6d5d3fd08e21414811d592a68d1f2c558` (2026
 
 This pins an inspected revision, not a claim that the latest remote revision is stable. CPU validation and its limits are recorded in VALIDATION.md. A pristine source snapshot can be obtained with `git archive f6d944f6d5d3fd08e21414811d592a68d1f2c558`; benchmark reports must identify both the binary and source used.
 
+Native Ubuntu follow-up built and tested this exact pin with Vulkan and compared it with Rigel. [P0C.md](P0C.md) and [VALIDATION.md](VALIDATION.md) record the migration repair, independent GPU runs and an upstream limitation observed with the local scaled-expert Gemma: CPU repacking can disable cache eligibility, and Vulkan rejects source-weight scales even after repacking is disabled. Unscaled IQ kernel availability does not establish support for scaled expert graphs. The upstream pin was not updated. The later opt-in Rigel scaled-operation prototype is documented in [VULKAN_SCALED_OPS.md](VULKAN_SCALED_OPS.md); it remains disabled by default because the full-model numerical gate is open.
+
 | Area | Actual source and seam | P0 decision |
 | --- | --- | --- |
 | MoE residency | `src/llama-moe-cache.{h,cpp}`, `llama_moe_cache::build_lookup`, `build_experts`, `copy`, `memory_breakdown` | Reuse; no replacement cache |

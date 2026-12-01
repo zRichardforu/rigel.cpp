@@ -136,3 +136,5 @@ Legend:
 |                            TRUNC | ❌ | ❌ | ✅ | 🟡 | 🟡 | ❌ | ✅ | ❌ | 🟡 | ✅ | ✅ | ✅ | ❌ | ❌ |
 |                          UPSCALE | ❌ | 🟡 | ✅ | ✅ | ❌ | 🟡 | ✅ | ✅ | 🟡 | ✅ | ✅ | ✅ | ❌ | ❌ |
 |                            XIELU | ❌ | ❌ | ✅ | ✅ | ❌ | ❌ | ✅ | ❌ | 🟡 | ✅ | ✅ | ✅ | ❌ | ❌ |
+
+Rigel fork note: the table/CSV describe the default backend path. Opt-in Vulkan scaled matrix support and its measured limits are documented in [VULKAN_SCALED_OPS.md](rigel/VULKAN_SCALED_OPS.md); it does not activate without `GGML_VK_RIGEL_SCALED_MATMUL=1`.

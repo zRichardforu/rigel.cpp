@@ -2,6 +2,50 @@
 
 bool vk_memory_logger_enabled = false;
 
+std::string ggml_vk_rigel_heap_snapshot(const vk::PhysicalDevice & physical) {
+    bool supported = false;
+    for (const auto & extension : physical.enumerateDeviceExtensionProperties()) {
+        supported |= strcmp(extension.extensionName, "VK_EXT_memory_budget") == 0;
+    }
+    vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget;
+    vk::PhysicalDeviceMemoryProperties2 props;
+    if (supported) { props.pNext = &budget; }
+    physical.getMemoryProperties2(&props);
+    std::ostringstream out;
+    out << "{\"scope\":\"current_process\",\"budget_supported\":" << (supported ? "true" : "false") << ",\"heaps\":[";
+    for (uint32_t i = 0; i < props.memoryProperties.memoryHeapCount; ++i) {
+        const auto & heap = props.memoryProperties.memoryHeaps[i];
+        if (i) { out << ','; }
+        out << "{\"index\":" << i << ",\"size_bytes\":" << heap.size
+            << ",\"device_local\":" << ((heap.flags & vk::MemoryHeapFlagBits::eDeviceLocal) ? "true" : "false")
+            << ",\"budget_bytes\":";
+        if (supported) { out << budget.heapBudget[i]; } else { out << "null"; }
+        out << ",\"usage_bytes\":";
+        if (supported) { out << budget.heapUsage[i]; } else { out << "null"; }
+        out << '}';
+    }
+    out << "]}";
+    return out.str();
+}
+
+void ggml_vk_rigel_memory_event(const vk_device & device, vk::Buffer buffer, size_t size, bool imported, bool allocation, uint64_t id) noexcept {
+    const char * enabled = getenv("GGML_VK_RIGEL_MEMORY_LOG");
+    if (!enabled || strcmp(enabled, "1") != 0 || id == 0) { return; }
+    try {
+        static std::mutex mutex;
+        const auto timestamp = std::chrono::steady_clock::now().time_since_epoch();
+        std::string heaps = "null";
+        try { heaps = ggml_vk_rigel_heap_snapshot(device->physical_device); } catch (...) {}
+        std::lock_guard<std::mutex> lock(mutex);
+        std::cerr << "rigel_vulkan_memory {\"schema_version\":1,\"device\":\"" << device->name
+            << "\",\"event\":\"" << (allocation ? "allocate" : "destroy") << "\",\"buffer\":\"" << buffer
+            << "\",\"id\":" << id << ",\"buffer_bytes\":" << size << ",\"imported_host\":" << (imported ? "true" : "false")
+            << ",\"steady_ns\":" << std::chrono::duration_cast<std::chrono::nanoseconds>(timestamp).count()
+            << ",\"memory\":" << heaps << "}" << std::endl;
+    } catch (...) {}
+}
+
+
 bool vk_perf_logger_enabled = false;
 
 bool vk_perf_logger_concurrent = false;

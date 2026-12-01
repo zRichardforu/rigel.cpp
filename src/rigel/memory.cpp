@@ -1,10 +1,27 @@
 #include "memory.h"
+#include "../../ggml/src/ggml-rigel-budget.h"
 
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
 
 namespace rigel {
+
+void configure_managed_plan(rigel_budget::ledger & ledger, const plan & policy, const std::string & device_pool) {
+    auto host = policy.host.effective_limit;
+    if (policy.unified.effective_limit) {
+        if (host && host != policy.unified.effective_limit) {
+            throw std::invalid_argument("host and unified refer to one physical pool; specify one equal limit");
+        }
+        host = policy.unified.effective_limit;
+    }
+    if (!host) { throw std::invalid_argument("managed host limit is unknown"); }
+    if (policy.device.effective_limit && (device_pool.empty() || device_pool == "host")) {
+        throw std::invalid_argument("discrete device needs an independent pool identity");
+    }
+    ledger.configure("host", *host);
+    if (policy.device.effective_limit) { ledger.configure(device_pool, *policy.device.effective_limit); }
+}
 
 uint64_t checked_add(uint64_t a, uint64_t b) {
     if (b > std::numeric_limits<uint64_t>::max() - a) {

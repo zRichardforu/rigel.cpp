@@ -40,10 +40,10 @@ int main(int argc, char ** argv) {
         for (const auto & d : devices) {
             out["devices"].push_back(common_json{{"name", d.name}, {"backend", d.backend}, {"description", d.description},
                 {"topology", rigel::topology_name(d.type)}, {"total_bytes", json_bytes(d.total)},
-                {"available_bytes", json_bytes(d.available)}, {"source", "ggml_backend_dev_get_props"},
+                {"available_bytes", json_bytes(d.available)}, {"source", "ggml_backend_dev_get_props"}, {"available_source", d.available_source},
                 {"alignment_bytes", d.alignment}, {"max_allocation_bytes", json_bytes(d.max_allocation)},
                 {"async", d.async}, {"host_buffer", d.host_buffer}, {"buffer_from_host_ptr", d.buffer_from_host_ptr},
-                {"events", d.events}});
+                {"events", d.events}, {"vulkan_memory", d.vulkan_heaps_json.empty() ? common_json(nullptr) : common_json::parse(d.vulkan_heaps_json)}});
         }
         if (params.rigel_profile.empty()) {
             if (!params.rigel_plan.empty() || !params.rigel_host_mib.empty() || !params.rigel_vram_mib.empty() || !params.rigel_unified_mib.empty()) {
